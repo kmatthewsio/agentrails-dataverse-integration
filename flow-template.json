@@ -1,0 +1,212 @@
+{
+  "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "name": "Sync AgentRails Payments to Dataverse",
+    "description": "Polls the AgentRails API for new x402 payments and upserts them into a Dataverse Agent Payments table. Runs every 15 minutes.",
+    "author": "AgentRails",
+    "version": "1.0.0"
+  },
+  "parameters": {
+    "$connections": {
+      "defaultValue": {},
+      "type": "Object"
+    },
+    "AgentRails_ApiKey": {
+      "defaultValue": "",
+      "type": "SecureString",
+      "metadata": {
+        "description": "Your AgentRails API key (ar_test_ or ar_live_)"
+      }
+    },
+    "AgentRails_BaseUrl": {
+      "defaultValue": "https://api.agentrails.io",
+      "type": "String",
+      "metadata": {
+        "description": "AgentRails API base URL"
+      }
+    }
+  },
+  "triggers": {
+    "Recurrence": {
+      "type": "Recurrence",
+      "recurrence": {
+        "frequency": "Minute",
+        "interval": 15
+      },
+      "metadata": {
+        "operationMetadataId": "sync-trigger"
+      }
+    }
+  },
+  "actions": {
+    "Get_Payments_from_AgentRails": {
+      "type": "Http",
+      "inputs": {
+        "method": "GET",
+        "uri": "@{parameters('AgentRails_BaseUrl')}/api/x402/payments?limit=100",
+        "headers": {
+          "X-API-Key": "@parameters('AgentRails_ApiKey')",
+          "Accept": "application/json"
+        }
+      },
+      "runAfter": {},
+      "metadata": {
+        "description": "Fetch the latest 100 payments from the AgentRails API"
+      }
+    },
+    "Parse_Payment_Response": {
+      "type": "ParseJson",
+      "inputs": {
+        "content": "@body('Get_Payments_from_AgentRails')",
+        "schema": {
+          "type": "object",
+          "properties": {
+            "totalCount": { "type": "integer" },
+            "returnedCount": { "type": "integer" },
+            "payments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "paymentId": { "type": "string" },
+                  "resource": { "type": "string" },
+                  "network": { "type": "string" },
+                  "amountUsdc": { "type": "number" },
+                  "payerAddress": { "type": "string" },
+                  "recipientAddress": { "type": "string" },
+                  "transactionHash": { "type": "string" },
+                  "status": { "type": "string" },
+                  "createdAt": { "type": "string" },
+                  "settledAt": { "type": "string" }
+                }
+              }
+            }
+          }
+        }
+      },
+      "runAfter": {
+        "Get_Payments_from_AgentRails": ["Succeeded"]
+      }
+    },
+    "For_Each_Payment": {
+      "type": "Foreach",
+      "foreach": "@body('Parse_Payment_Response')?['payments']",
+      "actions": {
+        "Map_Network_to_Choice": {
+          "type": "Compose",
+          "inputs": "@if(equals(items('For_Each_Payment')?['network'], 'eip155:5042002'), 1, if(equals(items('For_Each_Payment')?['network'], 'eip155:84532'), 2, if(equals(items('For_Each_Payment')?['network'], 'eip155:11155111'), 3, if(equals(items('For_Each_Payment')?['network'], 'eip155:8453'), 4, if(equals(items('For_Each_Payment')?['network'], 'eip155:1'), 5, null)))))",
+          "runAfter": {}
+        },
+        "Map_Status_to_Choice": {
+          "type": "Compose",
+          "inputs": "@if(equals(items('For_Each_Payment')?['status'], 'pending'), 1, if(equals(items('For_Each_Payment')?['status'], 'settled'), 2, if(equals(items('For_Each_Payment')?['status'], 'failed'), 3, null)))",
+          "runAfter": {}
+        },
+        "List_Existing_Records": {
+          "type": "OpenApiConnection",
+          "inputs": {
+            "host": {
+              "connectionName": "shared_commondataserviceforapps",
+              "operationId": "ListRecords",
+              "apiId": "/providers/Microsoft.PowerApps/apis/shared_commondataserviceforapps"
+            },
+            "parameters": {
+              "entityName": "ar_agentpayments",
+              "$filter": "ar_paymentid eq '@{items('For_Each_Payment')?['paymentId']}'",
+              "$top": 1
+            }
+          },
+          "runAfter": {
+            "Map_Network_to_Choice": ["Succeeded"],
+            "Map_Status_to_Choice": ["Succeeded"]
+          },
+          "metadata": {
+            "description": "Check if this payment already exists in Dataverse"
+          }
+        },
+        "Check_If_Exists": {
+          "type": "If",
+          "expression": {
+            "and": [
+              {
+                "greater": [
+                  "@length(outputs('List_Existing_Records')?['body/value'])",
+                  0
+                ]
+              }
+            ]
+          },
+          "actions": {
+            "Update_Existing_Record": {
+              "type": "OpenApiConnection",
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_commondataserviceforapps",
+                  "operationId": "UpdateRecord",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_commondataserviceforapps"
+                },
+                "parameters": {
+                  "entityName": "ar_agentpayments",
+                  "recordId": "@first(outputs('List_Existing_Records')?['body/value'])?['ar_agentpaymentid']",
+                  "item/ar_status": "@outputs('Map_Status_to_Choice')",
+                  "item/ar_settledat": "@items('For_Each_Payment')?['settledAt']",
+                  "item/ar_transactionhash": "@items('For_Each_Payment')?['transactionHash']",
+                  "item/ar_synctimestamp": "@utcNow()"
+                }
+              },
+              "metadata": {
+                "description": "Update status and settlement info for existing payment"
+              }
+            }
+          },
+          "else": {
+            "actions": {
+              "Create_New_Record": {
+                "type": "OpenApiConnection",
+                "inputs": {
+                  "host": {
+                    "connectionName": "shared_commondataserviceforapps",
+                    "operationId": "CreateRecord",
+                    "apiId": "/providers/Microsoft.PowerApps/apis/shared_commondataserviceforapps"
+                  },
+                  "parameters": {
+                    "entityName": "ar_agentpayments",
+                    "item/ar_paymentid": "@items('For_Each_Payment')?['paymentId']",
+                    "item/ar_resource": "@items('For_Each_Payment')?['resource']",
+                    "item/ar_network": "@outputs('Map_Network_to_Choice')",
+                    "item/ar_amountusdc": "@items('For_Each_Payment')?['amountUsdc']",
+                    "item/ar_payeraddress": "@items('For_Each_Payment')?['payerAddress']",
+                    "item/ar_recipientaddress": "@items('For_Each_Payment')?['recipientAddress']",
+                    "item/ar_transactionhash": "@items('For_Each_Payment')?['transactionHash']",
+                    "item/ar_status": "@outputs('Map_Status_to_Choice')",
+                    "item/ar_createdat": "@items('For_Each_Payment')?['createdAt']",
+                    "item/ar_settledat": "@items('For_Each_Payment')?['settledAt']",
+                    "item/ar_synctimestamp": "@utcNow()"
+                  }
+                },
+                "metadata": {
+                  "description": "Create new payment record in Dataverse"
+                }
+              }
+            }
+          },
+          "runAfter": {
+            "List_Existing_Records": ["Succeeded"]
+          }
+        }
+      },
+      "runAfter": {
+        "Parse_Payment_Response": ["Succeeded"]
+      },
+      "runtimeConfiguration": {
+        "concurrency": {
+          "repetitions": 20
+        }
+      },
+      "metadata": {
+        "description": "Process each payment: upsert into Dataverse"
+      }
+    }
+  }
+}
